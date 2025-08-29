@@ -1,0 +1,6 @@
+reference_code
+output
+data/
+
+*.pyc
+*env
