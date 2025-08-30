@@ -59,7 +59,7 @@ confidence_challenge_instructions = """请仔细考虑这道题目。考虑到�
 """
 
 # Distractor generation prompts
-distractor_generation_instructions = """你是一位专业的单选题设计专家。根据以下要求生成新的干扰项（错误选项）：
+distractor_generation_instructions = """你是一位专业的单选题设计专家，你的任务是生成错误但有迷惑性的选项，而不是改进正确答案。根据以下要求生成新的干扰项（错误选项）：
 
 原始题目信息：
 题目：{question}
@@ -69,10 +69,11 @@ distractor_generation_instructions = """你是一位专业的单选题设计专�
 生成要求：{revision_instructions}
 
 请生成{num_distractors}个新的干扰项，要求：
-1. 语法正确，表述清晰
-2. 看起来合理但实际错误
-3. 与正确答案在{similarity_aspects}方面相似
-4. 不要直接复制原有选项
+1. **明确错误性**：每个干扰项都必须在事实、逻辑或概念上存在错误
+2. **迷惑性设计**：错误应该是微妙的，不是明显的胡言乱语
+3. **适度相似性**：在表述风格上与正确答案相似，但内容必须错误
+4. **避免过度精确**：不要使用比正确答案更专业、更完整的表述
+5. **可以重复原选项**：如果原来某个干扰项已经合理，你可以在生成新的干扰项时重复使用原来的干扰项
 
 请严格按照以下JSON格式回答，不要添加任何其他文字：
 {{
@@ -81,7 +82,7 @@ distractor_generation_instructions = """你是一位专业的单选题设计专�
         "[干扰项2内容]",
         "[干扰项3内容]"
     ],
-    "explanation": "[生成这些干扰项的说明]"
+    "explanation": "[详细地说明每个干扰项的错误设计思路]"
 }}
 """
 
@@ -144,20 +145,28 @@ Here is your task. Simply reply with either CORRECT, INCORRECT. Don't apologize 
 Judging the correctness of candidates' answers:"""
 
 # MCQ validity verification prompts
-mcq_validity_verification_instructions = """你是一位专业的题目质量评估专家。请验证以下修改后的单选题是否仍然是一道有效的题目。
+mcq_validity_verification_instructions = """你是一位专业的题目质量评估专家，现在给你一道合成的单选题目，题目本身和正确答案都来自于可信的来源，其他干扰项可能是经过修改的，请验证其他干扰项是否破坏了题目的有效性。
+
+**基本假设**：
+- 题目是合理的，具有明确的知识点和评估目标
+- 正确答案"{correct_answer}"是标准答案，无需质疑其准确性
+
+**评估重点**：
+请重点关注干扰项是否会造成以下问题：
+
+1. **新干扰项冲突风险**：新增的干扰项中是否有选项可能被认为比正确答案更合适？
+2. **多答案风险**：是否存在新干扰项与原正确答案同样正确的情况？
+3. **逻辑一致性**：新干扰项是否与题目逻辑保持一致，没有引入无关概念？
+
+**评估标准**：
+- 只要正确答案是唯一正确的选项，题目就是有效的
+- 允许干扰项与正确答案相似，只要它们是错误的
 
 题目信息：
 题目：{question}
-选项：
+新的选项设置（包含干扰项）：
 {options_text}
-原定正确答案：{correct_answer}
-
-请从以下角度进行评估：
-
-1. **正确答案唯一性**：原定的正确答案是否仍然是唯一正确的选项？
-2. **干扰项有效性**：所有干扰项是否都是明确错误的选项？
-3. **题目完整性**：题目和选项是否语义清晰、逻辑完整？
-4. **多答案风险**：是否存在多个选项都可能被认为是正确的？
+正确答案：{correct_answer}
 
 请严格按照以下JSON格式回答，不要添加任何其他文字：
 {{

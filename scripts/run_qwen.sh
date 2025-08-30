@@ -20,10 +20,10 @@ for mcq_num in ${mcq_list[@]}; do
     --output-dir output/mcq_${mcq_num} \
     --max-revision-cycles 10 \
     --solver-model "qwen2.5-32b-instruct" \
-    --solver-base-url "http://10.130.129.48:8000/v1" \
+    --solver-base-url "http://10.130.130.118:8000/v1" \
     --solver-api-key "test-key" \
     --generator-model "qwen2.5-32b-instruct" \
-    --generator-base-url "http://10.130.129.48:8000/v1" \
+    --generator-base-url "http://10.130.130.118:8000/v1" \
     --generator-api-key "test-key" \
     2>&1 | tee ${log_file}
 done
