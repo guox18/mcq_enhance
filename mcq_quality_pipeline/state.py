@@ -39,12 +39,30 @@ class SolverResponse(BaseModel):
     confidence: float = 0.0
 
 
+class PassRateResults(BaseModel):
+    """Results from multiple test iterations to calculate pass rates."""
+    correct_count: int = 0
+    total_count: int = 0
+    pass_rate: float = 0.0
+    responses: List[SolverResponse] = Field(default_factory=list)
+
+
 class TestResults(BaseModel):
     """Results from adversarial probing tests."""
+    # Legacy single-test results (for backward compatibility)
     truth_ablation_passed: Optional[bool] = None
     truth_ablation_response: Optional[SolverResponse] = None
     confidence_challenge_passed: Optional[bool] = None
     confidence_challenge_response: Optional[SolverResponse] = None
+    
+    # New pass rate based results
+    baseline_pass_rate: Optional[PassRateResults] = None
+    truth_ablation_pass_rate: Optional[PassRateResults] = None
+    confidence_challenge_pass_rate: Optional[PassRateResults] = None
+    
+    # Pass rate analysis
+    ablation_pass_rate_drop: Optional[float] = None  # Baseline - Ablation
+    confidence_pass_rate_drop: Optional[float] = None  # Baseline - Confidence
 
 
 QualityDiagnosis = Literal[
@@ -63,9 +81,12 @@ QualityDiagnosis = Literal[
 class DistractorRevision(BaseModel):
     """Instructions and results for distractor revision."""
     revision_type: Literal["surface_similarity", "conceptual_difficulty", "comprehensive"]
+    revision_mode: Literal["replace", "augment"] = "replace"  # New field to track revision mode
     instructions: str
     new_options: Optional[List[str]] = None
     revised_mcq: Optional[MCQData] = None
+    original_option_count: Optional[int] = None  # Track original number of options
+    target_option_count: Optional[int] = None    # Track target number of options
 
 
 class ValidityVerificationResult(BaseModel):

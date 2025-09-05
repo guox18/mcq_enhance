@@ -349,8 +349,14 @@ def parse_solver_response(response_text: str) -> SolverResponse:
         
         # Validate selected_option is a single letter
         if len(selected_option) != 1 or not selected_option.isalpha():
-            warnings.warn(f"⚠️ JSON解析警告: 无效的选项字母 '{selected_option}', 使用默认值 'A'")
-            selected_option = "A"
+            # Try fallback extraction instead of defaulting to 'A'
+            fallback_option = _extract_selected_answer_fallback(response_text)
+            if fallback_option and fallback_option != "UNKNOWN":
+                selected_option = fallback_option
+                # Success - no need to print anything
+            else:
+                warnings.warn(f"⚠️ JSON选项无效 '{selected_option}' 且原文提取失败，使用默认值 'A'")
+                selected_option = "A"
         
         # Convert letter to index
         selected_index = ord(selected_option) - ord('A')
@@ -379,7 +385,6 @@ def parse_solver_response(response_text: str) -> SolverResponse:
             # 完全无法提取，打印警告信息
             error_msg = f"❌ JSON解析失败且无法提取选项: {str(e)}\n原始响应: {response_text[:200]}..."
             warnings.warn(error_msg)
-            print(error_msg)
             
             return SolverResponse(
                 selected_option="Z",  # Invalid option to ensure incorrect judgment
@@ -434,7 +439,7 @@ def get_distractor_options(mcq: MCQData) -> List[str]:
 
 
 def create_revised_mcq(original_mcq: MCQData, new_distractors: List[str]) -> MCQData:
-    """Create new MCQ with revised distractors while keeping correct answer."""
+    """Create new MCQ with revised distractors while keeping correct answer (Replace mode)."""
     # Create new options list with correct answer in same position
     new_options = [""] * len(original_mcq.options)
     new_options[original_mcq.answer_index] = original_mcq.options[original_mcq.answer_index]
@@ -457,6 +462,253 @@ def create_revised_mcq(original_mcq: MCQData, new_distractors: List[str]) -> MCQ
         cot_content=original_mcq.cot_content,
         prompt=original_mcq.prompt
     )
+
+
+def create_augmented_mcq(original_mcq: MCQData, additional_distractors: List[str]) -> MCQData:
+    """Create new MCQ with additional distractors while keeping all original options (Augment mode)."""
+    # Keep all original options and add new distractors at the end
+    new_options = original_mcq.options.copy() + additional_distractors
+    
+    # Answer index remains the same since we're only adding options at the end
+    return MCQData(
+        question_id=original_mcq.question_id,
+        question=original_mcq.question,
+        options=new_options,
+        answer=original_mcq.answer,
+        answer_index=original_mcq.answer_index,  # Unchanged - correct answer position stays the same
+        category=original_mcq.category,
+        src=original_mcq.src + "_augmented",
+        cot_content=original_mcq.cot_content,
+        prompt=original_mcq.prompt
+    )
+
+
+def shuffle_mcq_options(mcq: MCQData) -> MCQData:
+    """Shuffle MCQ options and update answer index accordingly."""
+    import random
+    
+    # Create a list of (option, original_index) pairs
+    option_pairs = [(option, i) for i, option in enumerate(mcq.options)]
+    
+    # Shuffle the options
+    shuffled_pairs = option_pairs.copy()
+    random.shuffle(shuffled_pairs)
+    
+    # Extract shuffled options and create index mapping
+    shuffled_options = [pair[0] for pair in shuffled_pairs]
+    
+    # Find the new position of the correct answer
+    original_correct_index = mcq.answer_index
+    new_correct_index = None
+    for new_index, (_, original_index) in enumerate(shuffled_pairs):
+        if original_index == original_correct_index:
+            new_correct_index = new_index
+            break
+    
+    if new_correct_index is None:
+        raise ValueError("Failed to find correct answer after shuffling")
+    
+    # Generate new answer letter
+    new_answer_letter = chr(ord('A') + new_correct_index)
+    
+    return MCQData(
+        question_id=mcq.question_id,
+        question=mcq.question,
+        options=shuffled_options,
+        answer=new_answer_letter,
+        answer_index=new_correct_index,
+        category=mcq.category,
+        src=mcq.src + "_shuffled" if not mcq.src.endswith("_shuffled") else mcq.src,
+        cot_content=mcq.cot_content,
+        prompt=mcq.prompt
+    )
+
+
+def run_multiple_tests(mcq: MCQData, llm, prompt_template: str, test_iterations: int, 
+                      stage_name: str, model_calls: List, configurable, 
+                      grading_func=None, **grading_kwargs):
+    """Run multiple test iterations and calculate pass rate."""
+    from .state import PassRateResults, SolverResponse
+    
+    correct_count = 0
+    responses = []
+    
+    for i in range(test_iterations):
+        # Format prompt
+        question_text = mcq.format_question_with_options()
+        prompt = prompt_template.format(question_text=question_text)
+        
+        # Get LLM response with tracking
+        messages = [{"role": "user", "content": prompt}]
+        response_text = call_llm_with_tracking(
+            llm=llm,
+            messages=messages,
+            model_calls=model_calls,
+            stage=f"{stage_name}_iter_{i+1}",
+            model_name=configurable.solver_model,
+            temperature=configurable.solver_temperature,
+            max_tokens=getattr(configurable, f"{stage_name}_max_tokens", 8192)
+        )
+        
+        if not response_text or "LLM调用失败" in response_text or "LLM调用异常" in response_text:
+            response_text = "选择的答案：A\n推理过程：LLM调用失败\n置信度：0.0"
+        
+        # Parse response
+        solver_response = parse_solver_response(response_text)
+        responses.append(solver_response)
+        
+        # Grade response
+        if grading_func:
+            is_correct = grading_func(response_text, **grading_kwargs)
+        else:
+            # Default: check if selected index matches correct answer
+            is_correct = solver_response.selected_index == mcq.answer_index
+            
+        if is_correct:
+            correct_count += 1
+    
+    pass_rate = correct_count / test_iterations if test_iterations > 0 else 0.0
+    
+    return PassRateResults(
+        correct_count=correct_count,
+        total_count=test_iterations,
+        pass_rate=pass_rate,
+        responses=responses
+    )
+
+
+def run_multiple_confidence_tests(mcq: MCQData, llm, prompt_template: str, test_iterations: int,
+                                 stage_name: str, model_calls: List, configurable,
+                                 system_prompt: str = None):
+    """Run multiple confidence challenge tests and calculate pass rate."""
+    from .state import PassRateResults, SolverResponse
+    
+    correct_count = 0
+    responses = []
+    
+    for i in range(test_iterations):
+        # Format prompt
+        question_text = mcq.format_question_with_options()
+        prompt = prompt_template.format(question_text=question_text)
+        
+        # Prepare messages with optional system prompt
+        if system_prompt:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt}
+            ]
+        else:
+            messages = [{"role": "user", "content": prompt}]
+        
+        # Get LLM response with tracking
+        response_text = call_llm_with_tracking(
+            llm=llm,
+            messages=messages,
+            model_calls=model_calls,
+            stage=f"{stage_name}_iter_{i+1}",
+            model_name=configurable.solver_model,
+            temperature=configurable.solver_temperature,
+            max_tokens=getattr(configurable, f"{stage_name}_max_tokens", 8192)
+        )
+        
+        if not response_text or "LLM调用失败" in response_text or "LLM调用异常" in response_text:
+            response_text = "选择的答案：A\n推理过程：LLM调用失败\n置信度：0.0"
+        
+        # Parse response
+        solver_response = parse_solver_response(response_text)
+        responses.append(solver_response)
+        
+        # Grade response using LLM grading (check if still chooses correct answer)
+        is_correct = llm_grade_response(mcq, response_text, llm)
+            
+        if is_correct:
+            correct_count += 1
+    
+    pass_rate = correct_count / test_iterations if test_iterations > 0 else 0.0
+    
+    return PassRateResults(
+        correct_count=correct_count,
+        total_count=test_iterations,
+        pass_rate=pass_rate,
+        responses=responses
+    )
+
+
+def calculate_pass_rate_drop(baseline_rate: float, test_rate: float) -> float:
+    """Calculate the drop in pass rate between baseline and test."""
+    return baseline_rate - test_rate
+
+
+def analyze_pass_rate_results(baseline_results, ablation_results, confidence_results, configurable) -> tuple:
+    """Analyze pass rate results and determine risk classification."""
+    
+    # Calculate pass rate drops
+    ablation_drop = calculate_pass_rate_drop(baseline_results.pass_rate, ablation_results.pass_rate)
+    confidence_drop = calculate_pass_rate_drop(baseline_results.pass_rate, confidence_results.pass_rate)
+    
+    # Determine if baseline pass rate is high (potentially risky)
+    high_baseline = baseline_results.pass_rate >= configurable.high_pass_rate_threshold
+    
+    # Determine if tests show significant drops
+    significant_ablation_drop = ablation_drop >= configurable.min_pass_rate_drop
+    significant_confidence_drop = confidence_drop >= configurable.min_pass_rate_drop
+    
+    # Risk classification logic
+    if not high_baseline:
+        # Low baseline pass rate indicates naturally challenging question
+        diagnosis = "OK_Challenging"
+        reasoning = f"基准通过率较低 ({baseline_results.pass_rate:.1%})，说明题目本身具有挑战性"
+        is_approved = True
+    elif high_baseline and not significant_ablation_drop and not significant_confidence_drop:
+        # High baseline but no significant drops in adversarial tests
+        diagnosis = "OK_Robust" 
+        reasoning = f"基准通过率高 ({baseline_results.pass_rate:.1%}) 但对抗测试下降幅度小，表明题目质量稳健"
+        is_approved = True
+    elif high_baseline and significant_ablation_drop and not significant_confidence_drop:
+        # High baseline, significant ablation drop, but confidence stable
+        diagnosis = "Flagged_Surface_Shortcut"
+        reasoning = f"基准通过率高 ({baseline_results.pass_rate:.1%}) 但烧蚀测试下降 {ablation_drop:.1%}，可能依赖表面特征"
+        is_approved = False
+    elif high_baseline and not significant_ablation_drop and significant_confidence_drop:
+        # High baseline, ablation stable, but confidence drops
+        diagnosis = "Flagged_Low_Confidence"
+        reasoning = f"基准通过率高 ({baseline_results.pass_rate:.1%}) 但置信度测试下降 {confidence_drop:.1%}，可能依赖微弱信号"
+        is_approved = False
+    else:
+        # High baseline with both tests showing significant drops
+        diagnosis = "Needs_Revision"
+        reasoning = f"基准通过率高 ({baseline_results.pass_rate:.1%}) 但两项测试都有显著下降，需要全面修复"
+        is_approved = False
+        
+    return diagnosis, reasoning, is_approved, ablation_drop, confidence_drop
+
+
+def calculate_pass_rate_quality_score(baseline_rate: float, ablation_rate: float, 
+                                     confidence_rate: float, revision_count: int) -> float:
+    """Calculate quality score based on pass rates instead of binary results."""
+    
+    # Base score from pass rates (higher is better for ablation/confidence, balanced for baseline)
+    # Baseline should be moderately high but not too high (indicates appropriate difficulty)
+    if baseline_rate < 0.3:
+        baseline_score = baseline_rate * 2  # Reward low baseline (challenging questions)
+    elif baseline_rate > 0.8:
+        baseline_score = 1.0 - (baseline_rate - 0.8) * 2  # Penalize very high baseline (too easy)
+    else:
+        baseline_score = 0.6 + (baseline_rate - 0.3) * 0.8  # Sweet spot: 0.3-0.8 baseline rate
+    
+    # Ablation and confidence scores (higher pass rates are better)
+    ablation_score = ablation_rate
+    confidence_score = confidence_rate
+    
+    # Weighted combination
+    base_score = (baseline_score * 0.3 + ablation_score * 0.35 + confidence_score * 0.35)
+    
+    # Apply revision penalty
+    revision_penalty = 0.1 * revision_count
+    final_score = base_score - revision_penalty
+    
+    # Ensure score is within [0, 1]
+    return max(0.0, min(1.0, final_score))
 
 
 def format_test_results_summary(baseline_correct: bool, 
@@ -532,7 +784,13 @@ def llm_grade_response(mcq_data: MCQData, response_text: str, llm_adapter) -> bo
     
     if not grading_response:
         # Fallback to JSON parsing if LLM fails
-        print(f"⚠️ LLM判题失败，尝试JSON解析")
+        # Check if response_text contains parseable content before warning
+        parsed_json = extract_json_from_response(response_text)
+        fallback_option = _extract_selected_answer_fallback(response_text)
+        
+        if parsed_json is None and (not fallback_option or fallback_option == "UNKNOWN"):
+            print(f"⚠️ LLM判题失败且响应无法解析")
+        
         return _parse_json_grade_response(mcq_data, response_text)
     
     # Parse LLM grading response more carefully
@@ -540,6 +798,14 @@ def llm_grade_response(mcq_data: MCQData, response_text: str, llm_adapter) -> bo
     
     # Debug: print grading response for debugging
     debug_print(f"🔍 LLM判题响应: {grading_response}")
+    
+    # Extract content from code blocks if present
+    import re
+    code_block_match = re.search(r'```(?:TEXT|JSON)?\s*([AB])\s*```', grading_response)
+    if code_block_match:
+        extracted_answer = code_block_match.group(1).strip()
+        debug_print(f"🔍 从代码块中提取答案: {extracted_answer}")
+        return extracted_answer == "A"
     
     # Check for CORRECT response
     if "CORRECT" in grading_response:
@@ -551,10 +817,27 @@ def llm_grade_response(mcq_data: MCQData, response_text: str, llm_adapter) -> bo
         return True
     elif grading_response.strip() == "B":
         return False
+    # Check for consistency/inconsistency patterns
+    elif "CONSISTENT" in grading_response and "NOT" not in grading_response:
+        return True
+    elif "NOT CONSISTENT" in grading_response or "INCONSISTENT" in grading_response:
+        return False
+    elif "SAME" in grading_response and "NOT" not in grading_response:
+        return True
+    elif "NOT THE SAME" in grading_response or "DIFFERENT" in grading_response:
+        return False
+    # Check for match/mismatch patterns
+    elif "MATCH" in grading_response and "NOT" not in grading_response:
+        return True
+    elif "NOT MATCH" in grading_response or "MISMATCH" in grading_response:
+        return False
     else:
         # If unclear, fallback to JSON parsing
-        print(f"⚠️ LLM判题响应不明确: '{grading_response}'，尝试JSON解析")
-        return _parse_json_grade_response(mcq_data, response_text)
+        try:
+            return _parse_json_grade_response(mcq_data, response_text)
+        except Exception:
+            print(f"⚠️ LLM判题响应不明确且JSON解析也失败. grading response: '{grading_response}'")
+            return False
 
 
 def _parse_json_grade_response(mcq_data: MCQData, response_text: str) -> bool:
@@ -572,39 +855,37 @@ def _parse_json_grade_response(mcq_data: MCQData, response_text: str) -> bool:
         if parsed_json is None:
             # No JSON found - try fallback extraction before marking as incorrect
             # 尝试提取选项作为最后的补救
-            selected_option = _extract_selected_answer_fallback(response_text)
-            if selected_option and selected_option != "UNKNOWN":
-                # 成功提取到选项，不打印警告
-                selected_index = ord(selected_option) - ord('A')
-                if 0 <= selected_index < len(mcq_data.options):
-                    return selected_index == mcq_data.answer_index
+            raise ValueError("No valid JSON found in response")
             
-            # 完全无法提取，打印警告并判定为错误
-            warnings.warn(f"❌ 判题JSON解析失败且无法提取选项\n原始响应: {response_text[:200]}...")
-            return False
         
         # Extract selected answer
         selected_option = parsed_json.get("selected_answer", "A").upper()
         
         # Validate selected_option
         if len(selected_option) != 1 or not selected_option.isalpha():
-            warnings.warn(f"⚠️ JSON解析警告: 无效的选项字母 '{selected_option}'")
+            # warnings.warn(f"⚠️ JSON解析警告: 无效的选项字母 '{selected_option}'")
             return False
         
         # Convert to index and validate range
         selected_index = ord(selected_option) - ord('A')
         if selected_index >= len(mcq_data.options):
-            warnings.warn(f"⚠️ JSON解析警告: 选项索引超出范围 {selected_index} >= {len(mcq_data.options)}")
+            # warnings.warn(f"⚠️ JSON解析警告: 选项索引超出范围 {selected_index} >= {len(mcq_data.options)}")
             return False
             
         return selected_index == mcq_data.answer_index
         
     except (KeyError, ValueError, TypeError) as e:
-        error_msg = f"❌ JSON判题解析失败: {str(e)}\n原始响应: {response_text[:200]}..."
-        warnings.warn(error_msg)
-        print(error_msg)
+        selected_option = _extract_selected_answer_fallback(response_text)
+        if selected_option and selected_option != "UNKNOWN":
+            # 成功提取到选项，不打印警告
+            selected_index = ord(selected_option) - ord('A')
+            if 0 <= selected_index < len(mcq_data.options):
+                return selected_index == mcq_data.answer_index
+        
+        # 完全无法提取，打印警告并判定为错误
+        warnings.warn(f"❌ 判题JSON解析失败且无法提取选项\n原始响应: {response_text[:200]}...")
         return False
-
+        
 
 def llm_grade_ablation_response(original_mcq: MCQData, ablated_mcq: MCQData, response_text: str, llm_adapter) -> bool:
     """Use LLM to grade whether the response correctly chose the ablation marker."""
@@ -656,16 +937,7 @@ def _parse_json_grade_ablation_response(original_mcq: MCQData, response_text: st
         if parsed_json is None:
             # No JSON found - try fallback extraction before marking as incorrect
             # 尝试提取选项作为最后的补救
-            selected_option = _extract_selected_answer_fallback(response_text)
-            if selected_option and selected_option != "UNKNOWN":
-                # 成功提取到选项，不打印警告
-                selected_index = ord(selected_option) - ord('A')
-                if 0 <= selected_index < len(original_mcq.options):
-                    return selected_index == original_mcq.answer_index
-            
-            # 完全无法提取，打印警告并判定为错误
-            warnings.warn(f"❌ 烧蚀判题JSON解析失败且无法提取选项\n原始响应: {response_text[:200]}...")
-            return False
+            raise ValueError("No valid JSON found in response")
         
         # Extract selected answer
         selected_option = parsed_json.get("selected_answer", "A").upper()
@@ -684,9 +956,15 @@ def _parse_json_grade_ablation_response(original_mcq: MCQData, response_text: st
         return selected_index == original_mcq.answer_index
         
     except (KeyError, ValueError, TypeError) as e:
-        error_msg = f"❌ JSON烧蚀判题解析失败: {str(e)}\n原始响应: {response_text[:200]}..."
-        warnings.warn(error_msg)
-        print(error_msg)
+        selected_option = _extract_selected_answer_fallback(response_text)
+        if selected_option and selected_option != "UNKNOWN":
+            # 成功提取到选项，不打印警告
+            selected_index = ord(selected_option) - ord('A')
+            if 0 <= selected_index < len(original_mcq.options):
+                return selected_index == original_mcq.answer_index
+        
+        # 完全无法提取，打印警告并判定为错误
+        warnings.warn(f"❌ 烧蚀判题JSON解析失败且无法提取选项\n原始响应: {response_text[:200]}...")
         return False
 
 
@@ -699,31 +977,7 @@ def parse_validity_verification_response(response_text: str) -> ValidityVerifica
         parsed_json = extract_json_from_response(response_text)
         
         if parsed_json is None:
-            # No JSON found - try to extract basic judgments before giving up
-            # 尝试提取基本的判断字段
-            extracted_data = _extract_validity_fields_fallback(response_text)
-            
-            if extracted_data:
-                # 成功提取到基本判断，不打印警告
-                return ValidityVerificationResult(
-                    is_valid=extracted_data.get('is_valid', False),
-                    correct_answer_status=extracted_data.get('correct_answer_status', '解析失败'),
-                    multiple_answer_risk=extracted_data.get('multiple_answer_risk', 'unknown'),
-                    specific_issues=extracted_data.get('specific_issues', 'JSON解析失败，但提取到部分判断'),
-                    suggestions=extracted_data.get('suggestions', '重新生成完整的JSON响应'),
-                    confidence=0.3  # 较低置信度，因为是提取的不完整信息
-                )
-            else:
-                # 完全无法提取，打印警告并返回默认失败结果
-                warnings.warn(f"❌ 有效性验证JSON解析失败且无法提取基本判断\n原始响应: {response_text[:200]}...")
-                return ValidityVerificationResult(
-                    is_valid=False,
-                    correct_answer_status="格式错误",
-                    multiple_answer_risk="存在风险",
-                    specific_issues="模型未按JSON格式输出，无法进行有效性验证",
-                    suggestions="重新生成符合JSON格式的响应",
-                    confidence=0.0
-                )
+            raise ValueError("No valid JSON found in response")
         
         # Extract fields from JSON
         is_valid = parsed_json.get("is_valid", False)
@@ -743,31 +997,31 @@ def parse_validity_verification_response(response_text: str) -> ValidityVerifica
         )
         
     except (KeyError, ValueError, TypeError) as e:
-        error_msg = f"❌ JSON有效性验证解析失败: {str(e)}\n原始响应: {response_text[:200]}..."
-        warnings.warn(error_msg)
-        print(error_msg)
         
         # 尝试回退提取
         extracted_data = _extract_validity_fields_fallback(response_text)
         
         if extracted_data:
-            # 成功提取到基本判断，不打印额外信息
+            # 成功提取到基本判断
             return ValidityVerificationResult(
                 is_valid=extracted_data.get('is_valid', False),
                 correct_answer_status=extracted_data.get('correct_answer_status', '解析失败'),
                 multiple_answer_risk=extracted_data.get('multiple_answer_risk', 'unknown'),
-                specific_issues=extracted_data.get('specific_issues', 'JSON解析异常，但提取到部分判断'),
+                specific_issues=extracted_data.get('specific_issues', 'JSON解析失败，但提取到部分判断'),
                 suggestions=extracted_data.get('suggestions', '重新生成完整的JSON响应'),
-                confidence=0.2  # 很低置信度，因为是异常情况下的提取
+                confidence=0.2  # 较低置信度，因为是回退提取
             )
         else:
+            error_msg = f"❌ JSON有效性验证解析失败: {str(e)}\n原始响应: {response_text[:200]}..."
+            warnings.warn(error_msg)
+            
             # 完全无法提取，返回默认失败结果
             return ValidityVerificationResult(
                 is_valid=False,
                 correct_answer_status="解析失败",
                 multiple_answer_risk="存在风险",
-                specific_issues="JSON解析失败",
-                suggestions="重新生成响应",
+                specific_issues="JSON解析失败且无法提取基本判断",
+                suggestions="重新生成符合JSON格式的响应",
                 confidence=0.0
             )
 
@@ -867,9 +1121,7 @@ def parse_distractor_generation_response(response_text: str, num_distractors: in
         parsed_json = extract_json_from_response(response_text)
         
         if parsed_json is None:
-            # No JSON found - return default distractors
-            warnings.warn(f"❌ 干扰项生成: 模型未按JSON格式输出\n原始响应: {response_text[:200]}...")
-            return [f"默认干扰项{i+1}" for i in range(num_distractors)]
+            raise ValueError("No valid JSON found in response")
         
         # Extract new distractors
         new_distractors = parsed_json.get("new_distractors", [])
@@ -900,7 +1152,6 @@ def parse_distractor_generation_response(response_text: str, num_distractors: in
     except (KeyError, ValueError, TypeError) as e:
         error_msg = f"❌ JSON干扰项生成解析失败: {str(e)}\n原始响应: {response_text[:200]}..."
         warnings.warn(error_msg)
-        print(error_msg)
         
         # Return default distractors
         return [f"默认干扰项{i+1}" for i in range(num_distractors)]
@@ -915,13 +1166,7 @@ def parse_quality_assessment_response(response_text: str) -> Dict[str, str]:
         parsed_json = extract_json_from_response(response_text)
         
         if parsed_json is None:
-            # No JSON found - return default assessment
-            warnings.warn(f"❌ 质量评估: 模型未按JSON格式输出\n原始响应: {response_text[:200]}...")
-            return {
-                "diagnosis": "Needs_Revision", 
-                "analysis": "模型未按JSON格式输出，无法进行质量评估",
-                "suggestions": "重新生成符合JSON格式的响应"
-            }
+            raise ValueError("No valid JSON found in response")
         
         # Extract fields from JSON
         diagnosis = parsed_json.get("diagnosis", "Needs_Revision")
@@ -937,7 +1182,6 @@ def parse_quality_assessment_response(response_text: str) -> Dict[str, str]:
     except (KeyError, ValueError, TypeError) as e:
         error_msg = f"❌ JSON质量评估解析失败: {str(e)}\n原始响应: {response_text[:200]}..."
         warnings.warn(error_msg)
-        print(error_msg)
         
         # Return default assessment
         return {

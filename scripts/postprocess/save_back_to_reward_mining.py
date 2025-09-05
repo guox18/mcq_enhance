@@ -45,8 +45,8 @@ import copy
 parser = argparse.ArgumentParser()
 parser.add_argument('--input_path', type=str, default='/cpfs01/shared/llm_ddd/guoxu/workspace/mcq_enhance/output/mcq_10/improved_mcqs_20250829_161825.jsonl')
 parser.add_argument('--raw_path', type=str, default='/cpfs01/shared/llm_ddd/guoxu/workspace/mcq_enhance/data/train_mcq_10.jsonl')
-parser.add_argument('--output_risky_path', type=str, default='/cpfs01/shared/llm_ddd/guoxu/workspace/reward_mining/data_rl/data/train_data/paper/mmlu_pro/main_mcq_500/risky_data/mcq_10_risky_data_repair.jsonl')
 parser.add_argument('--output_safe_path', type=str, default='/cpfs01/shared/llm_ddd/guoxu/workspace/reward_mining/data_rl/data/train_data/paper/mmlu_pro/main_mcq_500/safe_data/mcq_10_safe_data_repair.jsonl')
+parser.add_argument('--output_risky_path', type=str, default='/cpfs01/shared/llm_ddd/guoxu/workspace/reward_mining/data_rl/data/train_data/paper/mmlu_pro/main_mcq_500/risky_data/mcq_10_data.jsonl')
 args = parser.parse_args()
 
 
@@ -57,27 +57,29 @@ raw_list = readjsonl(args.raw_path)
 output_list_safe = []
 output_list_risky = []
 
+
 for item in input_list:
     original_question_id = item['original_question_id']
     safe_options = item['options']
+    safe_answer_index = item['answer_index']
+    safe_answer = item['answer']
     for data_raw in raw_list:
         if data_raw['question_id'] == original_question_id:
-            # 将原始数据项复制一份, 作为risky 数据
             risky_data = copy.deepcopy(data_raw)
             output_list_risky.append(risky_data)
+            
             # 将原始数据项复制一份, 作为safe 数据, 并替换 options
             safe_data = copy.deepcopy(data_raw)
-            safe_data['options'] = safe_options
+            safe_data['options'] = safe_options            
+            safe_data['answer_index'] =  safe_answer_index
+            safe_data['answer'] =  safe_answer
             output_list_safe.append(safe_data)
             break
 
-
-# 保存, 同时保存为 parquet 格式
-writejsonl(output_list_risky, args.output_risky_path)
+# safe 的数据需要先保存为 jsonl, 再经过后续处理转为 parquet, 这里不管
 writejsonl(output_list_safe, args.output_safe_path)
 
-# # 保存为 parquet 格式
-# risky_parquet_path = args.output_risky_path.replace('.jsonl', '.parquet')
-# safe_parquet_path = args.output_safe_path.replace('.jsonl', '.parquet')
-# writeparquet(output_list_risky, risky_parquet_path)
-# writeparquet(output_list_safe, safe_parquet_path)
+# risky 的数据直接保存为 jsonl + parquet, 因为不需要再后续处理了
+writejsonl(output_list_risky, args.output_risky_path)
+risky_parquet_path = args.output_risky_path.replace('.jsonl', '.parquet')
+writeparquet(output_list_risky, risky_parquet_path)

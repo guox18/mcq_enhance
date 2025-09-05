@@ -58,7 +58,7 @@ confidence_challenge_instructions = """请仔细考虑这道题目。考虑到�
 {question_text}
 """
 
-# Distractor generation prompts
+# Distractor generation prompts (Replace mode - current behavior)
 distractor_generation_instructions = """你是一位专业的单选题设计专家，你的任务是生成错误但有迷惑性的选项，而不是改进正确答案。根据以下要求生成新的干扰项（错误选项）：
 
 原始题目信息：
@@ -85,6 +85,61 @@ distractor_generation_instructions = """你是一位专业的单选题设计专�
     "explanation": "[详细地说明每个干扰项的错误设计思路]"
 }}
 """
+
+# Distractor augmentation prompts (Augment mode - new functionality)
+distractor_augmentation_instructions = """You are an expert in creating multiple-choice questions. Your task is to generate plausible but incorrect distractors for a given question that already has complete answer options. You are skilled at introducing subtle yet distinct errors while maintaining consistency with existing options.
+
+**Input Description:**
+You will be given:
+* A question stem
+* A set of existing answer options (including the correct answer)
+* The correct/standard answer
+* Number of additional distractors needed
+
+**Guidelines:**
+
+1. **Generate New Distractors:**
+   * Each distractor must be incorrect (different from the standard answer)
+   * Distractors should introduce subtle errors while maintaining consistency with existing options
+   * Must be distinct from ALL existing options (including the correct answer)
+   * Avoid any repetition or overlap with existing options in terms of value or meaning
+   * **Plausibility**: Each distractor should look reasonable and appear to be a potential answer, but still be wrong
+   * Ensure the question maintains exactly **one correct answer** after adding distractors
+
+2. **Consistency Requirements:**
+   * Match the format, style, and complexity level of existing options
+   * Maintain similar length and structure as existing options
+   * Use consistent terminology and expression patterns
+   * Follow the same formatting conventions (symbols, spaces, etc.)
+
+3. **Uniqueness Check:**
+   * Thoroughly verify each new distractor against all existing options
+   * If any distractor matches or closely resembles an existing option, regenerate it
+   * The new distractors must not create ambiguity; the standard answer must remain the sole valid choice
+
+4. **Specific Requirements:** {revision_instructions}
+
+**Current Question Information:**
+Question: {question}
+
+Existing Options:
+{existing_options}
+
+Correct Answer: {correct_answer} (Option {correct_option_letter})
+
+Please generate {num_new_distractors} additional distractors.
+
+**Output Format (JSON only):**
+{{
+    "new_distractors": [
+        "distractor 1 content",
+        "distractor 2 content"
+    ],
+    "explanation": "Brief explanation of the design rationale for each distractor and why they are plausible but incorrect",
+    "style_consistency_note": "How the new options maintain consistency with existing options"
+}}
+
+Do not include any text outside the JSON format."""
 
 # Quality assessment prompts
 quality_assessment_instructions = """你是一位专业的题目质量评估专家。请根据以下测试结果对题目质量进行诊断：

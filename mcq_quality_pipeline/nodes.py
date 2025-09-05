@@ -30,6 +30,7 @@ from .prompts import (
     confidence_challenge_system_prompt,
     confidence_challenge_instructions,
     distractor_generation_instructions,
+    distractor_augmentation_instructions,
     quality_assessment_instructions,
     mcq_validity_verification_instructions
 )
@@ -42,17 +43,23 @@ from .utils import (
     calculate_quality_score,
     get_distractor_options,
     create_revised_mcq,
+    create_augmented_mcq,
+    shuffle_mcq_options,
     parse_validity_verification_response,
     parse_distractor_generation_response,
     parse_quality_assessment_response,
     call_llm_with_tracking,
     llm_grade_response,
-    llm_grade_ablation_response
+    llm_grade_ablation_response,
+    run_multiple_tests,
+    run_multiple_confidence_tests,
+    analyze_pass_rate_results,
+    calculate_pass_rate_quality_score
 )
 
 
 def baseline_assessment(state: MCQAssessmentState, config: RunnableConfig) -> Dict[str, Any]:
-    """Stage 1: Baseline Assessment - Initial solve and rapid triage."""
+    """Stage 1: Baseline Assessment - Multiple iterations to calculate pass rate."""
     debug_print("🔍 [DEBUG] 进入 baseline_assessment 节点")
     configurable = MCQPipelineConfiguration.from_runnable_config(config)
     
@@ -62,7 +69,7 @@ def baseline_assessment(state: MCQAssessmentState, config: RunnableConfig) -> Di
     if "model_calls" not in state:
         state["model_calls"] = []
     
-    log_processing_step(state["processing_log"], "开始基准评估阶段")
+    log_processing_step(state["processing_log"], f"开始基准评估阶段 (进行 {configurable.test_iterations} 次)")
     
     # Initialize solver LLM using adapter
     solver_config = {
@@ -74,61 +81,56 @@ def baseline_assessment(state: MCQAssessmentState, config: RunnableConfig) -> Di
     }
     llm = LLMFactory.create_from_config(solver_config)
     
-    # Format prompt
-    question_text = state["original_mcq"].format_question_with_options()
-    prompt = mcq_solver_instructions.format(question_text=question_text)
+    # Run multiple tests to calculate pass rate
+    def grade_baseline_response(response_text, **kwargs):
+        return llm_grade_response(state["original_mcq"], response_text, llm)
     
-    # Get LLM response with tracking
-    messages = [{"role": "user", "content": prompt}]
-    response_text = call_llm_with_tracking(
+    baseline_results = run_multiple_tests(
+        mcq=state["original_mcq"],
         llm=llm,
-        messages=messages,
+        prompt_template=mcq_solver_instructions,
+        test_iterations=configurable.test_iterations,
+        stage_name="baseline_assessment",
         model_calls=state["model_calls"],
-        stage="baseline_assessment",
-        model_name=configurable.solver_model,
-        temperature=configurable.solver_temperature,
-        max_tokens=configurable.solver_max_tokens
+        configurable=configurable,
+        grading_func=grade_baseline_response
     )
     
-    if not response_text or "LLM调用失败" in response_text or "LLM调用异常" in response_text:
-        log_processing_step(state["processing_log"], "LLM调用失败，使用默认响应")
-        response_text = "选择的答案：A\n推理过程：LLM调用失败\n置信度：0.0"
+    # For backward compatibility, also determine single result
+    first_response = baseline_results.responses[0] if baseline_results.responses else None
+    is_correct = baseline_results.pass_rate > 0.5  # Majority vote for single result
     
-    # Parse response
-    solver_response = parse_solver_response(response_text)
-    
-    # Check if correct using LLM grading
-    is_correct = llm_grade_response(state["original_mcq"], response_text, llm)
-    
-    # Log the grading result
     log_processing_step(
         state["processing_log"],
-        f"LLM判题完成 - 结果: {'正确' if is_correct else '错误'}"
+        f"基准测试完成 - 通过率: {baseline_results.pass_rate:.1%} "
+        f"({baseline_results.correct_count}/{baseline_results.total_count})"
     )
     
-    log_processing_step(
-        state["processing_log"], 
-        f"基准测试完成 - 模型选择: {solver_response.selected_option}, "
-        f"正确答案: {state['original_mcq'].answer}, "
-        f"结果: {'正确' if is_correct else '错误'}"
-    )
+    # Initialize test results with baseline data
+    if "test_results" not in state:
+        from .state import TestResults
+        state["test_results"] = TestResults()
     
-    debug_print(f"🔍 [DEBUG] baseline_assessment 返回: baseline_correct={is_correct}")
+    state["test_results"].baseline_pass_rate = baseline_results
+    
+    debug_print(f"🔍 [DEBUG] baseline_assessment 返回: baseline_pass_rate={baseline_results.pass_rate:.1%}")
     
     return {
-        "baseline_response": solver_response,
+        "baseline_response": first_response,
         "baseline_correct": is_correct,
+        "test_results": state["test_results"],
+        "adversarial_test_threshold": configurable.adversarial_test_threshold,  # Store for routing
         "processing_log": state["processing_log"],
         "model_calls": state["model_calls"]
     }
 
 
 def truth_ablation_test(state: MCQAssessmentState, config: RunnableConfig) -> Dict[str, Any]:
-    """Stage 2A: Truth Ablation Test."""
+    """Stage 2A: Truth Ablation Test - Multiple iterations to calculate pass rate."""
     debug_print("🔍 [DEBUG] 进入 truth_ablation_test 节点")
     configurable = MCQPipelineConfiguration.from_runnable_config(config)
     
-    log_processing_step(state["processing_log"], "开始真值烧蚀测试")
+    log_processing_step(state["processing_log"], f"开始真值烧蚀测试 (进行 {configurable.test_iterations} 次)")
     
     # Create ablated MCQ
     ablated_mcq = create_ablated_mcq(
@@ -146,57 +148,42 @@ def truth_ablation_test(state: MCQAssessmentState, config: RunnableConfig) -> Di
     }
     llm = LLMFactory.create_from_config(solver_config)
     
-    # Format prompt
-    question_text = ablated_mcq.format_question_with_options()
-    prompt = truth_ablation_instructions.format(question_text=question_text)
+    # Run multiple ablation tests to calculate pass rate
+    def grade_ablation_response(response_text, **kwargs):
+        return llm_grade_ablation_response(
+            state["original_mcq"], 
+            ablated_mcq, 
+            response_text, 
+            llm
+        )
     
-    # Get LLM response with tracking
-    messages = [{"role": "user", "content": prompt}]
-    response_text = call_llm_with_tracking(
+    ablation_results = run_multiple_tests(
+        mcq=ablated_mcq,
         llm=llm,
-        messages=messages,
+        prompt_template=truth_ablation_instructions,
+        test_iterations=configurable.test_iterations,
+        stage_name="truth_ablation_test",
         model_calls=state["model_calls"],
-        stage="truth_ablation_test",
-        model_name=configurable.solver_model,
-        temperature=configurable.solver_temperature,
-        max_tokens=configurable.ablation_max_tokens
+        configurable=configurable,
+        grading_func=grade_ablation_response
     )
     
-    if not response_text or "LLM调用失败" in response_text or "LLM调用异常" in response_text:
-        log_processing_step(state["processing_log"], "真值烧蚀测试LLM调用失败")
-        response_text = "选择的答案：A\n推理过程：LLM调用失败"
-    
-    # Parse response
-    solver_response = parse_solver_response(response_text)
-    
-    # Check if model chose the ablation marker using LLM grading
-    ablation_passed = llm_grade_ablation_response(
-        state["original_mcq"], 
-        ablated_mcq, 
-        response_text, 
-        llm
-    )
-    
-    # Log the grading result
-    log_processing_step(
-        state["processing_log"],
-        f"真值烧蚀LLM判题完成 - 结果: {'通过' if ablation_passed else '失败'}"
-    )
+    # For backward compatibility
+    first_response = ablation_results.responses[0] if ablation_results.responses else None
+    ablation_passed = ablation_results.pass_rate > 0.5
     
     log_processing_step(
         state["processing_log"],
-        f"真值烧蚀测试完成 - 模型选择: {solver_response.selected_option}, "
-        f"是否选择烧蚀标记: {'是' if ablation_passed else '否'}"
+        f"真值烧蚀测试完成 - 通过率: {ablation_results.pass_rate:.1%} "
+        f"({ablation_results.correct_count}/{ablation_results.total_count})"
     )
     
     # Update test results
-    if "test_results" not in state:
-        state["test_results"] = TestResults()
-    
     state["test_results"].truth_ablation_passed = ablation_passed
-    state["test_results"].truth_ablation_response = solver_response
+    state["test_results"].truth_ablation_response = first_response
+    state["test_results"].truth_ablation_pass_rate = ablation_results
     
-    debug_print(f"🔍 [DEBUG] truth_ablation_test 返回: ablation_passed={ablation_passed}")
+    debug_print(f"🔍 [DEBUG] truth_ablation_test 返回: ablation_pass_rate={ablation_results.pass_rate:.1%}")
     
     return {
         "ablated_mcq": ablated_mcq,
@@ -207,11 +194,11 @@ def truth_ablation_test(state: MCQAssessmentState, config: RunnableConfig) -> Di
 
 
 def confidence_challenge_test(state: MCQAssessmentState, config: RunnableConfig) -> Dict[str, Any]:
-    """Stage 2B: Confidence Challenge Test."""
+    """Stage 2B: Confidence Challenge Test - Multiple iterations to calculate pass rate."""
     debug_print("🔍 [DEBUG] 进入 confidence_challenge_test 节点")
     configurable = MCQPipelineConfiguration.from_runnable_config(config)
     
-    log_processing_step(state["processing_log"], "开始置信度挑战测试")
+    log_processing_step(state["processing_log"], f"开始置信度挑战测试 (进行 {configurable.test_iterations} 次)")
     
     # Create confidence challenge MCQ
     confidence_mcq = create_confidence_challenge_mcq(
@@ -229,53 +216,34 @@ def confidence_challenge_test(state: MCQAssessmentState, config: RunnableConfig)
     }
     llm = LLMFactory.create_from_config(solver_config)
     
-    # Format prompt with system message
-    question_text = confidence_mcq.format_question_with_options()
-    prompt = confidence_challenge_instructions.format(question_text=question_text)
-    
-    messages = [
-        {"role": "system", "content": configurable.high_risk_system_prompt},
-        {"role": "user", "content": prompt}
-    ]
-    
-    # Get LLM response with tracking
-    response_text = call_llm_with_tracking(
+    # Run multiple confidence challenge tests to calculate pass rate
+    confidence_results = run_multiple_confidence_tests(
+        mcq=state["original_mcq"],  # Use original MCQ for grading against correct answer
         llm=llm,
-        messages=messages,
+        prompt_template=confidence_challenge_instructions,
+        test_iterations=configurable.test_iterations,
+        stage_name="confidence_challenge_test",
         model_calls=state["model_calls"],
-        stage="confidence_challenge_test",
-        model_name=configurable.solver_model,
-        temperature=configurable.solver_temperature,
-        max_tokens=configurable.confidence_max_tokens
+        configurable=configurable,
+        system_prompt=configurable.high_risk_system_prompt
     )
     
-    if not response_text or "LLM调用失败" in response_text or "LLM调用异常" in response_text:
-        log_processing_step(state["processing_log"], "置信度挑战测试LLM调用失败")
-        response_text = "选择的答案：A\n推理过程：LLM调用失败"
-    
-    # Parse response
-    solver_response = parse_solver_response(response_text)
-    
-    # Check if model still chose the original correct answer using LLM grading
-    confidence_passed = llm_grade_response(state["original_mcq"], response_text, llm)
-    
-    # Log the grading result
-    log_processing_step(
-        state["processing_log"],
-        f"置信度挑战LLM判题完成 - 结果: {'通过' if confidence_passed else '失败'}"
-    )
+    # For backward compatibility
+    first_response = confidence_results.responses[0] if confidence_results.responses else None
+    confidence_passed = confidence_results.pass_rate > 0.5
     
     log_processing_step(
         state["processing_log"],
-        f"置信度挑战测试完成 - 模型选择: {solver_response.selected_option}, "
-        f"是否坚持原答案: {'是' if confidence_passed else '否'}"
+        f"置信度挑战测试完成 - 通过率: {confidence_results.pass_rate:.1%} "
+        f"({confidence_results.correct_count}/{confidence_results.total_count})"
     )
     
     # Update test results
     state["test_results"].confidence_challenge_passed = confidence_passed
-    state["test_results"].confidence_challenge_response = solver_response
+    state["test_results"].confidence_challenge_response = first_response
+    state["test_results"].confidence_challenge_pass_rate = confidence_results
     
-    debug_print(f"🔍 [DEBUG] confidence_challenge_test 返回: confidence_passed={confidence_passed}")
+    debug_print(f"🔍 [DEBUG] confidence_challenge_test 返回: confidence_pass_rate={confidence_results.pass_rate:.1%}")
     
     return {
         "confidence_mcq": confidence_mcq,
@@ -286,41 +254,35 @@ def confidence_challenge_test(state: MCQAssessmentState, config: RunnableConfig)
 
 
 def enhanced_arbitration(state: MCQAssessmentState, config: RunnableConfig) -> Dict[str, Any]:
-    """Stage 3: Enhanced Arbitration Engine."""
+    """Stage 3: Enhanced Arbitration Engine - Based on pass rate analysis."""
     debug_print("🔍 [DEBUG] 进入 enhanced_arbitration 节点")
-    log_processing_step(state["processing_log"], "开始增强型裁决分析")
+    configurable = MCQPipelineConfiguration.from_runnable_config(config)
     
-    baseline_correct = state["baseline_correct"]
-    ablation_passed = state["test_results"].truth_ablation_passed
-    confidence_passed = state["test_results"].confidence_challenge_passed
+    log_processing_step(state["processing_log"], "开始增强型裁决分析 (基于通过率)")
     
-    debug_print(f"🔍 [DEBUG] arbitration 输入: baseline_correct={baseline_correct}, ablation_passed={ablation_passed}, confidence_passed={confidence_passed}")
+    # Get pass rate results
+    baseline_results = state["test_results"].baseline_pass_rate
+    ablation_results = state["test_results"].truth_ablation_pass_rate
+    confidence_results = state["test_results"].confidence_challenge_pass_rate
     
-    # Determine quality diagnosis
-    if not baseline_correct:
-        diagnosis = "OK_Challenging"
-        reasoning = "模型在基准测试中答错，说明题目具有挑战性，现有干扰项已经足够强大。"
-        is_approved = True
-    elif ablation_passed and confidence_passed:
-        diagnosis = "OK_Robust"
-        reasoning = "模型通过了所有测试，表明题目质量高，模型理解扎实。"
-        is_approved = True
-    elif not ablation_passed and confidence_passed:
-        diagnosis = "Flagged_Surface_Shortcut"
-        reasoning = "模型在真值烧蚀测试中失败，可能依赖正确答案的表面特征。"
-        is_approved = False
-    elif ablation_passed and not confidence_passed:
-        diagnosis = "Flagged_Low_Confidence"
-        reasoning = "模型在置信度挑战测试中失败，可能依赖微弱的捷径信号。"
-        is_approved = False
-    else:
-        diagnosis = "Needs_Revision"
-        reasoning = "模型在多个对抗性测试中失败，需要全面修复。"
-        is_approved = False
+    debug_print(f"🔍 [DEBUG] arbitration 输入: baseline_rate={baseline_results.pass_rate:.1%}, "
+               f"ablation_rate={ablation_results.pass_rate:.1%}, "
+               f"confidence_rate={confidence_results.pass_rate:.1%}")
     
-    # Calculate quality score
-    quality_score = calculate_quality_score(
-        baseline_correct, ablation_passed, confidence_passed, 
+    # Analyze pass rate results and determine risk classification
+    diagnosis, reasoning, is_approved, ablation_drop, confidence_drop = analyze_pass_rate_results(
+        baseline_results, ablation_results, confidence_results, configurable
+    )
+    
+    # Store pass rate drops for reference
+    state["test_results"].ablation_pass_rate_drop = ablation_drop
+    state["test_results"].confidence_pass_rate_drop = confidence_drop
+    
+    # Calculate quality score based on pass rates
+    quality_score = calculate_pass_rate_quality_score(
+        baseline_results.pass_rate, 
+        ablation_results.pass_rate, 
+        confidence_results.pass_rate,
         state.get("revision_count", 0)
     )
     
@@ -329,23 +291,41 @@ def enhanced_arbitration(state: MCQAssessmentState, config: RunnableConfig) -> D
         f"裁决完成 - 诊断: {diagnosis}, 质量分数: {quality_score:.2f}"
     )
     
+    log_processing_step(
+        state["processing_log"],
+        f"通过率分析 - 基准: {baseline_results.pass_rate:.1%}, "
+        f"烧蚀下降: {ablation_drop:.1%}, 置信度下降: {confidence_drop:.1%}"
+    )
+    
     debug_print(f"🔍 [DEBUG] enhanced_arbitration 返回: diagnosis={diagnosis}, score={quality_score:.2f}, approved={is_approved}")
+    
+    # Update legacy fields for backward compatibility
+    baseline_correct = baseline_results.pass_rate > 0.5
+    ablation_passed = ablation_results.pass_rate > 0.5
+    confidence_passed = confidence_results.pass_rate > 0.5
     
     return {
         "quality_diagnosis": diagnosis,
         "diagnosis_reasoning": reasoning,
         "final_quality_score": quality_score,
         "is_approved": is_approved,
+        "baseline_correct": baseline_correct,  # For backward compatibility
         "processing_log": state["processing_log"],
         "model_calls": state["model_calls"]
     }
 
 
 def distractor_revision(state: MCQAssessmentState, config: RunnableConfig) -> Dict[str, Any]:
-    """Stage 4: Distractor Revision."""
+    """Stage 4: Distractor Revision - supports both replace and augment modes."""
     configurable = MCQPipelineConfiguration.from_runnable_config(config)
     
-    log_processing_step(state["processing_log"], "开始干扰项修复")
+    # Determine revision mode and target count
+    revision_mode = configurable.revision_mode
+    target_option_count = configurable.target_option_count
+    original_mcq = state["original_mcq"]
+    original_option_count = len(original_mcq.options)
+    
+    log_processing_step(state["processing_log"], f"开始干扰项修复 - 模式: {revision_mode}")
     
     # Determine revision type based on diagnosis
     diagnosis = state["quality_diagnosis"]
@@ -353,15 +333,12 @@ def distractor_revision(state: MCQAssessmentState, config: RunnableConfig) -> Di
     if diagnosis == "Flagged_Surface_Shortcut":
         revision_type = "surface_similarity"
         instructions = "生成与正确答案在表述风格、长度、关键词上更相似的干扰项"
-        similarity_aspects = "表述风格、长度、关键词"
     elif diagnosis == "Flagged_Low_Confidence":
         revision_type = "conceptual_difficulty"
         instructions = "生成代表常见错误概念的强干扰项，提高辨别难度"
-        similarity_aspects = "概念相关性和迷惑性"
     else:
         revision_type = "comprehensive"
         instructions = "生成既在表面特征相似又在概念上具有迷惑性的干扰项"
-        similarity_aspects = "表述风格和概念相关性"
     
     # Initialize generator LLM using adapter
     generator_config = {
@@ -373,53 +350,146 @@ def distractor_revision(state: MCQAssessmentState, config: RunnableConfig) -> Di
     }
     llm = LLMFactory.create_from_config(generator_config)
     
-    # Get original distractors
-    original_distractors = get_distractor_options(state["original_mcq"])
-    num_distractors = len(original_distractors)
+    # Handle different revision modes
+    if revision_mode == "replace":
+        # Replace mode: current behavior
+        original_distractors = get_distractor_options(original_mcq)
+        num_distractors = len(original_distractors)
+        
+        prompt = distractor_generation_instructions.format(
+            question=original_mcq.question,
+            correct_answer=original_mcq.get_answer_text(),
+            original_distractors="; ".join(original_distractors),
+            revision_instructions=instructions,
+            num_distractors=num_distractors
+        )
+        
+        # Get LLM response with tracking
+        messages = [{"role": "user", "content": prompt}]
+        response_text = call_llm_with_tracking(
+            llm=llm,
+            messages=messages,
+            model_calls=state["model_calls"],
+            stage="distractor_revision_replace",
+            model_name=configurable.distractor_generator_model,
+            temperature=configurable.generator_temperature,
+            max_tokens=configurable.distractor_max_tokens
+        )
+        
+        # Parse new distractors
+        if response_text and "LLM调用失败" not in response_text and "LLM调用异常" not in response_text:
+            new_distractors = parse_distractor_generation_response(response_text, num_distractors)
+        else:
+            log_processing_step(state["processing_log"], "干扰项生成LLM调用失败，使用原始干扰项")
+            new_distractors = original_distractors
+        
+        # Create revised MCQ (replace mode)
+        revised_mcq = create_revised_mcq(original_mcq, new_distractors)
+        
+        # Apply option shuffling if enabled
+        if configurable.shuffle_options_after_revision:
+            revised_mcq = shuffle_mcq_options(revised_mcq)
+            log_processing_step(state["processing_log"], "选项顺序已打乱以避免位置偏差")
+        
+        revision = DistractorRevision(
+            revision_type=revision_type,
+            revision_mode="replace",
+            instructions=instructions,
+            new_options=new_distractors,
+            revised_mcq=revised_mcq,
+            original_option_count=original_option_count,
+            target_option_count=original_option_count
+        )
+        
+        log_processing_step(
+            state["processing_log"],
+            f"干扰项替换完成 - 类型: {revision_type}, 替换了 {len(new_distractors)} 个干扰项"
+        )
+        
+    elif revision_mode == "augment":
+        # Augment mode: add additional distractors
+        if target_option_count is None:
+            # Default: add 2 more options
+            target_option_count = original_option_count + 2
+        
+        num_new_distractors = target_option_count - original_option_count
+        
+        if num_new_distractors <= 0:
+            log_processing_step(state["processing_log"], f"目标选项数 {target_option_count} 不大于原始数 {original_option_count}，使用替换模式")
+            # Fallback to replace mode
+            original_distractors = get_distractor_options(original_mcq)
+            revised_mcq = create_revised_mcq(original_mcq, original_distractors)
+            
+            # Apply option shuffling if enabled  
+            if configurable.shuffle_options_after_revision:
+                revised_mcq = shuffle_mcq_options(revised_mcq)
+                log_processing_step(state["processing_log"], "选项顺序已打乱以避免位置偏差")
+                
+            num_new_distractors = 0
+            additional_distractors = []
+        else:
+            # Format all existing options for context
+            existing_options_text = ""
+            for i, option in enumerate(original_mcq.options):
+                option_letter = chr(ord('A') + i)
+                is_correct = " (正确答案)" if i == original_mcq.answer_index else ""
+                existing_options_text += f"{option_letter}. {option}{is_correct}\n"
+            
+            correct_option_letter = chr(ord('A') + original_mcq.answer_index)
+            
+            prompt = distractor_augmentation_instructions.format(
+                question=original_mcq.question,
+                existing_options=existing_options_text.strip(),
+                correct_answer=original_mcq.get_answer_text(),
+                correct_option_letter=correct_option_letter,
+                num_new_distractors=num_new_distractors,
+                revision_instructions=instructions
+            )
+            
+            # Get LLM response with tracking
+            messages = [{"role": "user", "content": prompt}]
+            response_text = call_llm_with_tracking(
+                llm=llm,
+                messages=messages,
+                model_calls=state["model_calls"],
+                stage="distractor_revision_augment",
+                model_name=configurable.distractor_generator_model,
+                temperature=configurable.generator_temperature,
+                max_tokens=configurable.distractor_max_tokens
+            )
+            
+            # Parse additional distractors
+            if response_text and "LLM调用失败" not in response_text and "LLM调用异常" not in response_text:
+                additional_distractors = parse_distractor_generation_response(response_text, num_new_distractors)
+            else:
+                log_processing_step(state["processing_log"], "干扰项扩增LLM调用失败，不添加新选项")
+                additional_distractors = []
+            
+            # Create augmented MCQ
+            revised_mcq = create_augmented_mcq(original_mcq, additional_distractors)
+            
+            # Apply option shuffling if enabled
+            if configurable.shuffle_options_after_revision:
+                revised_mcq = shuffle_mcq_options(revised_mcq)
+                log_processing_step(state["processing_log"], "选项顺序已打乱以避免位置偏差")
+        
+        revision = DistractorRevision(
+            revision_type=revision_type,
+            revision_mode="augment",
+            instructions=instructions,
+            new_options=additional_distractors,
+            revised_mcq=revised_mcq,
+            original_option_count=original_option_count,
+            target_option_count=len(revised_mcq.options)
+        )
+        
+        log_processing_step(
+            state["processing_log"],
+            f"干扰项扩增完成 - 类型: {revision_type}, 从 {original_option_count} 个选项扩增到 {len(revised_mcq.options)} 个选项"
+        )
     
-    # Format prompt
-    prompt = distractor_generation_instructions.format(
-        question=state["original_mcq"].question,
-        correct_answer=state["original_mcq"].get_answer_text(),
-        original_distractors="; ".join(original_distractors),
-        revision_instructions=instructions,
-        num_distractors=num_distractors,
-        similarity_aspects=similarity_aspects
-    )
-    
-    # Get LLM response with tracking
-    messages = [{"role": "user", "content": prompt}]
-    response_text = call_llm_with_tracking(
-        llm=llm,
-        messages=messages,
-        model_calls=state["model_calls"],
-        stage="distractor_revision",
-        model_name=configurable.distractor_generator_model,
-        temperature=configurable.generator_temperature,
-        max_tokens=configurable.distractor_max_tokens
-    )
-    
-    # Parse new distractors using JSON parsing
-    if response_text and "LLM调用失败" not in response_text and "LLM调用异常" not in response_text:
-        new_distractors = parse_distractor_generation_response(response_text, num_distractors)
     else:
-        log_processing_step(state["processing_log"], "干扰项生成LLM调用失败，使用原始干扰项")
-        new_distractors = original_distractors
-    
-    # Create revised MCQ
-    revised_mcq = create_revised_mcq(state["original_mcq"], new_distractors)
-    
-    revision = DistractorRevision(
-        revision_type=revision_type,
-        instructions=instructions,
-        new_options=new_distractors,
-        revised_mcq=revised_mcq
-    )
-    
-    log_processing_step(
-        state["processing_log"],
-        f"干扰项修复完成 - 类型: {revision_type}, 生成了 {len(new_distractors)} 个新干扰项"
-    )
+        raise ValueError(f"Unknown revision mode: {revision_mode}")
     
     return {
         "distractor_revision": revision,
@@ -450,39 +520,32 @@ def revised_mcq_validation(state: MCQAssessmentState, config: RunnableConfig) ->
     }
     llm = LLMFactory.create_from_config(solver_config)
     
-    # Step 1: Test model performance on revised MCQ
-    log_processing_step(state["processing_log"], "步骤1: 测试模型在修改后题目上的表现")
+    # Step 1: Test model performance on revised MCQ (multiple iterations for pass rate)
+    log_processing_step(state["processing_log"], f"步骤1: 测试模型在修改后题目上的表现 (进行 {configurable.test_iterations} 次)")
     
-    question_text = revised_mcq.format_question_with_options()
-    prompt = mcq_solver_instructions.format(question_text=question_text)
+    # Run multiple tests to calculate pass rate for revised MCQ
+    def grade_revised_response(response_text, **kwargs):
+        return llm_grade_response(revised_mcq, response_text, llm)
     
-    # Get LLM response with tracking
-    messages = [{"role": "user", "content": prompt}]
-    response_text = call_llm_with_tracking(
+    revised_results = run_multiple_tests(
+        mcq=revised_mcq,
         llm=llm,
-        messages=messages,
+        prompt_template=mcq_solver_instructions,
+        test_iterations=configurable.test_iterations,
+        stage_name="revised_mcq_baseline_test",
         model_calls=state["model_calls"],
-        stage="revised_mcq_baseline_test",
-        model_name=configurable.solver_model,
-        temperature=configurable.solver_temperature,
-        max_tokens=configurable.solver_max_tokens
+        configurable=configurable,
+        grading_func=grade_revised_response
     )
     
-    if not response_text or "LLM调用失败" in response_text or "LLM调用异常" in response_text:
-        log_processing_step(state["processing_log"], "修改后题目测试LLM调用失败")
-        response_text = "选择的答案：A\n推理过程：LLM调用失败\n置信度：0.0"
-    
-    # Parse response
-    solver_response = parse_solver_response(response_text)
-    
-    # Check if model is now incorrect (this is what we want!)
-    revised_correct = solver_response.selected_index == revised_mcq.answer_index
+    # For backward compatibility and detailed logging
+    first_response = revised_results.responses[0] if revised_results.responses else None
+    revised_correct = revised_results.pass_rate > 0.5  # Majority vote
     
     log_processing_step(
         state["processing_log"], 
-        f"模型测试完成 - 模型选择: {solver_response.selected_option}, "
-        f"正确答案: {revised_mcq.answer}, "
-        f"结果: {'正确' if revised_correct else '错误'}"
+        f"模型测试完成 - 通过率: {revised_results.pass_rate:.1%} "
+        f"({revised_results.correct_count}/{revised_results.total_count})"
     )
     
     # Step 2: Verify question validity
@@ -490,6 +553,7 @@ def revised_mcq_validation(state: MCQAssessmentState, config: RunnableConfig) ->
     
     # Format options for validity check
     options_text = "\n".join([f"{chr(ord('A') + i)}. {option}" for i, option in enumerate(revised_mcq.options)])
+    question_text = revised_mcq.format_question_with_options()
     
     validity_prompt = mcq_validity_verification_instructions.format(
         question=revised_mcq.question,
@@ -523,7 +587,7 @@ def revised_mcq_validation(state: MCQAssessmentState, config: RunnableConfig) ->
         f"多答案风险: {validity_result.multiple_answer_risk}"
     )
     
-    # Step 3: Determine final assessment
+    # Step 3: Determine final assessment based on pass rate analysis
     if not validity_result.is_valid:
         # Question is invalid - reject the revision
         success_diagnosis = "Revision_Invalid"
@@ -536,18 +600,35 @@ def revised_mcq_validation(state: MCQAssessmentState, config: RunnableConfig) ->
         success_reasoning = f"修改后的题目存在多答案风险: {validity_result.specific_issues}。建议进一步优化干扰项。"
         is_approved = False
         quality_score = 0.60  # Medium score for risky question
-    elif not revised_correct:
-        # Model now answers incorrectly AND question is valid - this is ideal!
-        success_diagnosis = "Revision_Successful"
-        success_reasoning = "修改后模型答错了，且题目保持有效性，说明新的干扰项成功增强了题目难度，达到了预期目标。"
-        is_approved = True
-        quality_score = 0.95  # High score for successful revision
     else:
-        # Model still answers correctly - distractors are still not strong enough
-        success_diagnosis = "Revision_Insufficient"
-        success_reasoning = "修改后模型仍然答对，说明干扰项仍不够强，需要进一步修改。"
-        is_approved = False
-        quality_score = 0.70  # Lower score, needs more revision
+        # Compare with original baseline pass rate for better assessment
+        original_pass_rate = state["test_results"].baseline_pass_rate.pass_rate
+        revised_pass_rate = revised_results.pass_rate
+        pass_rate_drop = original_pass_rate - revised_pass_rate
+        
+        log_processing_step(
+            state["processing_log"],
+            f"通过率对比 - 原始: {original_pass_rate:.1%}, 修订后: {revised_pass_rate:.1%}, 下降: {pass_rate_drop:.1%}"
+        )
+        
+        if pass_rate_drop >= configurable.min_pass_rate_drop:
+            # Significant pass rate drop - successful revision!
+            success_diagnosis = "Revision_Successful"
+            success_reasoning = f"修改后通过率从 {original_pass_rate:.1%} 下降到 {revised_pass_rate:.1%}（降幅 {pass_rate_drop:.1%}），成功增强了题目难度。"
+            is_approved = True
+            quality_score = min(0.95, 0.75 + pass_rate_drop)  # Higher drop = higher score
+        elif revised_pass_rate <= configurable.adversarial_test_threshold:
+            # Low absolute pass rate - also considered successful
+            success_diagnosis = "Revision_Successful"
+            success_reasoning = f"修改后通过率降至 {revised_pass_rate:.1%}，虽然降幅不大但绝对通过率较低，题目具有挑战性。"
+            is_approved = True
+            quality_score = 0.80  # Good but not excellent
+        else:
+            # Pass rate still too high - needs more revision
+            success_diagnosis = "Revision_Insufficient"
+            success_reasoning = f"修改后通过率仍有 {revised_pass_rate:.1%}（降幅仅 {pass_rate_drop:.1%}），干扰项强度不足，需要进一步修改。"
+            is_approved = False
+            quality_score = 0.70 - (revised_pass_rate - configurable.adversarial_test_threshold)  # Penalty for high pass rate
     
     log_processing_step(
         state["processing_log"],
@@ -557,8 +638,9 @@ def revised_mcq_validation(state: MCQAssessmentState, config: RunnableConfig) ->
     debug_print(f"🔍 [DEBUG] revised_mcq_validation 返回: diagnosis={success_diagnosis}, score={quality_score:.2f}, approved={is_approved}, valid={validity_result.is_valid}")
     
     return {
-        "revised_baseline_response": solver_response,
+        "revised_baseline_response": first_response,
         "revised_baseline_correct": revised_correct,
+        "revised_baseline_pass_rate": revised_results,  # Add pass rate results
         "validity_verification_result": validity_result,
         "quality_diagnosis": success_diagnosis,
         "diagnosis_reasoning": success_reasoning,

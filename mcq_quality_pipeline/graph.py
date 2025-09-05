@@ -30,16 +30,23 @@ from .nodes import (
 
 
 def should_continue_to_adversarial_tests(state: MCQAssessmentState) -> Literal["adversarial_tests", "approved"]:
-    """Routing function after baseline assessment."""
-    baseline_correct = state["baseline_correct"]
-    debug_print(f"🔍 [DEBUG] should_continue_to_adversarial_tests: baseline_correct={baseline_correct}")
+    """Routing function after baseline assessment - based on pass rate."""
+    # Use pass rate instead of single test result
+    baseline_results = state["test_results"].baseline_pass_rate
+    baseline_pass_rate = baseline_results.pass_rate if baseline_results else 0.0
     
-    if baseline_correct:
-        # Model got it right - need adversarial testing
+    # Get threshold from state (stored during assessment)
+    adversarial_threshold = state.get("adversarial_test_threshold", 0.5)
+    
+    debug_print(f"🔍 [DEBUG] should_continue_to_adversarial_tests: baseline_pass_rate={baseline_pass_rate:.1%}, threshold={adversarial_threshold:.1%}")
+    
+    # If pass rate is high (> threshold), need adversarial testing to check for shortcuts
+    if baseline_pass_rate > adversarial_threshold:
+        # High pass rate - need adversarial testing
         debug_print("🔍 [DEBUG] 路由到 adversarial_tests (truth_ablation)")
         return "adversarial_tests"
     else:
-        # Model got it wrong - challenging question, approved directly
+        # Low pass rate - challenging question, approved directly
         debug_print("🔍 [DEBUG] 路由到 approved (finalize)")
         return "approved"
 

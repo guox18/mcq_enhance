@@ -37,9 +37,29 @@ def parse_arguments():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用示例:
+  # 基本使用（默认：替换模式 + 选项打乱 + 5次迭代测试）
   python run_complete_pipeline.py --data-path data/sample_data.jsonl --base-url http://localhost:8000/v1
+  
+  # 使用替换模式修订干扰项（默认）
+  python run_complete_pipeline.py --revision-mode replace --max-revision-cycles 3
+  
+  # 使用扩增模式，将4选题扩增为6选题，并打乱选项顺序
+  python run_complete_pipeline.py --revision-mode augment --target-option-count 6
+  
+  # 调整通过率测试参数（更严格的风险检测）
+  python run_complete_pipeline.py --test-iterations 10 --min-pass-rate-drop 0.2 --high-pass-rate-threshold 0.8
+  
+  # 快速测试模式（减少迭代次数）
+  python run_complete_pipeline.py --test-iterations 3 --min-pass-rate-drop 0.4
+  
+  # 调整对抗性测试触发阈值（更敏感的shortcut检测）
+  python run_complete_pipeline.py --adversarial-test-threshold 0.3 --high-pass-rate-threshold 0.6
+  
+  # 禁用选项顺序打乱（保持原有顺序）
+  python run_complete_pipeline.py --revision-mode augment --no-shuffle-options
+  
+  # 并发处理与模型配置
   python run_complete_pipeline.py --solver-model gpt-4 --generator-model gpt-3.5-turbo --max-workers 8
-  python run_complete_pipeline.py --process-count 20 --max-revision-cycles 3
         """
     )
     
@@ -122,15 +142,15 @@ def parse_arguments():
     parser.add_argument(
         "--solver-temperature", 
         type=float, 
-        default=0.1,
-        help="解题模型温度 (默认: 0.1)"
+        default=1.0,
+        help="解题模型温度 (默认: 1.0)"
     )
     
     parser.add_argument(
         "--generator-temperature", 
         type=float, 
-        default=0.7,
-        help="生成模型温度 (默认: 0.7)"
+        default=0.3,
+        help="生成模型温度 (默认: 0.3)"
     )
     
     # 管线配置参数
@@ -153,6 +173,63 @@ def parse_arguments():
         type=str, 
         default="我不确定，放弃作答",
         help="不确定选项文本 (默认: '我不确定，放弃作答')"
+    )
+    
+    parser.add_argument(
+        "--revision-mode", 
+        type=str, 
+        default="replace",
+        choices=["replace", "augment"],
+        help="干扰项修订模式: replace(替换现有干扰项) 或 augment(扩增新干扰项) (默认: replace)"
+    )
+    
+    parser.add_argument(
+        "--target-option-count", 
+        type=int, 
+        default=None,
+        help="扩增模式下的目标选项数量，如将4选题扩增为6选题 (默认: None，自动增加2个选项)"
+    )
+    
+    parser.add_argument(
+        "--shuffle-options", 
+        action="store_true",
+        default=True,
+        help="修订后是否打乱选项顺序以避免位置偏差 (默认: True)"
+    )
+    
+    parser.add_argument(
+        "--no-shuffle-options", 
+        action="store_false",
+        dest="shuffle_options",
+        help="禁用修订后的选项顺序打乱功能"
+    )
+    
+    parser.add_argument(
+        "--test-iterations", 
+        type=int, 
+        default=5,
+        help="每个测试的迭代次数，用于计算通过率 (默认: 5)"
+    )
+    
+    parser.add_argument(
+        "--min-pass-rate-drop", 
+        type=float, 
+        default=0.3,
+        help="判定测试失败的最小通过率下降幅度 (默认: 0.3，即30%%下降)"
+    )
+    
+    parser.add_argument(
+        "--high-pass-rate-threshold", 
+        type=float, 
+        default=0.3,
+        help="判定题目可能存在风险的高通过率阈值 (默认: 0.3，即70%%)"
+    )
+    
+    parser.add_argument(
+        "--adversarial-test-threshold", 
+        type=float, 
+        default=0.5,
+        help="触发对抗性测试的通过率阈值 (默认: 0.5，即50%%)"
     )
     
     # 并发配置参数
@@ -212,6 +289,28 @@ def validate_arguments(args):
         
     if args.sleep_between_requests < 0:
         errors.append("请求间延迟不能为负数")
+        
+    # 验证修订模式参数
+    if args.revision_mode == "augment" and args.target_option_count is not None:
+        if args.target_option_count <= 0:
+            errors.append("目标选项数量必须大于0")
+        elif args.target_option_count < 3:
+            errors.append("目标选项数量至少应为3（包含正确答案）")
+            
+    # 验证通过率测试参数
+    if args.test_iterations <= 0:
+        errors.append("测试迭代次数必须大于0")
+    elif args.test_iterations > 20:
+        errors.append("测试迭代次数不建议超过20（会显著增加计算时间）")
+        
+    if not (0.0 <= args.min_pass_rate_drop <= 1.0):
+        errors.append("通过率下降阈值必须在0.0-1.0之间")
+        
+    if not (0.0 <= args.high_pass_rate_threshold <= 1.0):
+        errors.append("高通过率阈值必须在0.0-1.0之间")
+        
+    if not (0.0 <= args.adversarial_test_threshold <= 1.0):
+        errors.append("对抗性测试阈值必须在0.0-1.0之间")
     
     # 验证URL格式
     if not (args.solver_base_url.startswith('http://') or args.solver_base_url.startswith('https://')):
@@ -361,18 +460,48 @@ def process_single_mcq(mcq_data, config, index, total):
         if final_state.get("revised_mcq"):
             original_mcq = final_state["original_mcq"]
             revised_mcq = final_state["revised_mcq"]
+            revision_info = final_state.get("distractor_revision")
+            revision_mode = revision_info.revision_mode if revision_info else "replace"
             
-            # 对比干扰项变化
+            # 根据修订模式处理不同的对比逻辑
             distractor_changes = []
-            for i, (orig_opt, rev_opt) in enumerate(zip(original_mcq.options, revised_mcq.options)):
-                if i != original_mcq.answer_index:  # 不比较正确答案
-                    if orig_opt != rev_opt:
-                        distractor_changes.append({
-                            "option_index": i,
-                            "option_letter": chr(ord('A') + i),
-                            "original": orig_opt,
-                            "revised": rev_opt
-                        })
+            augmented_options = []
+            
+            if revision_mode == "replace":
+                # 替换模式：对比同位置的选项变化
+                for i, (orig_opt, rev_opt) in enumerate(zip(original_mcq.options, revised_mcq.options)):
+                    if i != original_mcq.answer_index:  # 不比较正确答案
+                        if orig_opt != rev_opt:
+                            distractor_changes.append({
+                                "option_index": i,
+                                "option_letter": chr(ord('A') + i),
+                                "original": orig_opt,
+                                "revised": rev_opt
+                            })
+            else:  # augment mode
+                # 扩增模式：标记哪些选项是新增的
+                original_count = len(original_mcq.options)
+                
+                # 检查原有选项是否有变化（理论上不应该有）
+                for i in range(min(original_count, len(revised_mcq.options))):
+                    if i != original_mcq.answer_index:
+                        orig_opt = original_mcq.options[i]
+                        rev_opt = revised_mcq.options[i]
+                        if orig_opt != rev_opt:
+                            distractor_changes.append({
+                                "option_index": i,
+                                "option_letter": chr(ord('A') + i),
+                                "original": orig_opt,
+                                "revised": rev_opt
+                            })
+                
+                # 记录新增的选项
+                for i in range(original_count, len(revised_mcq.options)):
+                    augmented_options.append({
+                        "option_index": i,
+                        "option_letter": chr(ord('A') + i),
+                        "content": revised_mcq.options[i]
+                    })
             
             result["revised_mcq"] = {
                 "question": revised_mcq.question,
@@ -380,11 +509,15 @@ def process_single_mcq(mcq_data, config, index, total):
                 "answer": revised_mcq.answer,
                 "answer_index": revised_mcq.answer_index,
                 "comparison_with_original": {
+                    "revision_mode": revision_mode,
                     "question_changed": original_mcq.question != revised_mcq.question,
                     "correct_answer_changed": original_mcq.get_answer_text() != revised_mcq.get_answer_text(),
+                    "original_option_count": len(original_mcq.options),
+                    "revised_option_count": len(revised_mcq.options),
                     "distractor_changes": distractor_changes,
-                    "total_changes": len(distractor_changes),
-                    "distractor_revision_info": serialize_object(final_state.get("distractor_revision")) if final_state.get("distractor_revision") else None
+                    "augmented_options": augmented_options,
+                    "total_changes": len(distractor_changes) + len(augmented_options),
+                    "distractor_revision_info": serialize_object(revision_info) if revision_info else None
                 }
             }
         
@@ -442,7 +575,16 @@ def run_full_pipeline_batch():
         # 管线配置
         "max_revision_cycles": args.max_revision_cycles,
         "ablation_marker": args.ablation_marker,
-        "uncertain_option": args.uncertain_option
+        "uncertain_option": args.uncertain_option,
+        "revision_mode": args.revision_mode,
+        "target_option_count": args.target_option_count,
+        "shuffle_options_after_revision": args.shuffle_options,
+        
+        # Pass rate based testing settings
+        "test_iterations": args.test_iterations,
+        "min_pass_rate_drop": args.min_pass_rate_drop,
+        "high_pass_rate_threshold": args.high_pass_rate_threshold,
+        "adversarial_test_threshold": args.adversarial_test_threshold
     }
     
     print(f"🔧 配置信息:")
@@ -452,6 +594,14 @@ def run_full_pipeline_batch():
     print(f"  生成模型: {config['distractor_generator_model']} ({config['generator_provider']})")
     print(f"  生成API端点: {config['generator_base_url']}")
     print(f"  最大修订轮次: {config['max_revision_cycles']}")
+    print(f"  修订模式: {config['revision_mode']}")
+    if config['revision_mode'] == 'augment' and config['target_option_count']:
+        print(f"  目标选项数量: {config['target_option_count']}")
+    print(f"  选项顺序打乱: {'启用' if config['shuffle_options_after_revision'] else '禁用'}")
+    print(f"  测试迭代次数: {config['test_iterations']}")
+    print(f"  通过率下降阈值: {config['min_pass_rate_drop']:.1%}")
+    print(f"  高通过率阈值: {config['high_pass_rate_threshold']:.1%}")
+    print(f"  对抗性测试阈值: {config['adversarial_test_threshold']:.1%}")
     
     # 测试API连接
     print(f"\n🔗 测试API连接...")
@@ -643,35 +793,133 @@ def save_results(results, successful_count, failed_count, config, output_dir_pat
     print(f"✅ 改进后通过的MCQ数据已保存: {improved_mcqs_file}")
     print(f"   包含 {approved_revised} 道修改后通过的题目")
     
-    # 4. 保存被丢弃的MCQ数据 (JSONL格式)
+    # 4. 保存被丢弃的MCQ数据 (JSONL格式) - 按诊断细分
     rejected_mcqs_file = output_dir / f"rejected_mcqs_{timestamp}.jsonl"
-    with open(rejected_mcqs_file, 'w', encoding='utf-8') as f:
+    revision_attempts_file = output_dir / f"revision_attempts_{timestamp}.jsonl"  # 新增：修改尝试数据
+    
+    revision_attempt_count = 0
+    
+    with open(rejected_mcqs_file, 'w', encoding='utf-8') as f_rejected, \
+         open(revision_attempts_file, 'w', encoding='utf-8') as f_attempts:
+        
         for result in results:
             if not result.get("assessment_results", {}).get("is_approved"):
-                # 被丢弃的题目，保存原始题目和失败原因
+                diagnosis = result["assessment_results"]["quality_diagnosis"]
                 original_mcq_data = serialize_object(result["original_mcq"])
-                rejected_mcq = {
+                
+                # 基础拒绝数据结构
+                base_rejected_data = {
                     **original_mcq_data,
                     "rejection_reason": {
-                        "diagnosis": result["assessment_results"]["quality_diagnosis"],
+                        "diagnosis": diagnosis,
                         "quality_score": result["assessment_results"].get("final_quality_score"),
                         "revision_count": result["assessment_results"].get("revision_count", 0),
                         "error_message": result["assessment_results"].get("error_message"),
                         "type": "rejected"
                     }
                 }
-                f.write(json.dumps(rejected_mcq, ensure_ascii=False) + '\n')
+                
+                # 如果是修改相关的状态，保存修改尝试信息
+                if diagnosis in ["Revision_Insufficient", "Revision_Invalid", "Revision_Risky"]:
+                    revision_attempt_data = {
+                        **base_rejected_data,
+                        "revision_details": {
+                            "revised_mcq": serialize_object(result.get("revised_mcq")) if result.get("revised_mcq") else None,
+                            "revision_history": result.get("revision_history", []),
+                            "validity_verification": serialize_object(result.get("validity_verification_result")) if result.get("validity_verification_result") else None,
+                            "test_results_after_revision": serialize_object(result.get("test_results")) if result.get("test_results") else None
+                        }
+                    }
+                    f_attempts.write(json.dumps(revision_attempt_data, ensure_ascii=False) + '\n')
+                    revision_attempt_count += 1
+                
+                # 所有拒绝的数据仍保存到rejected文件
+                f_rejected.write(json.dumps(base_rejected_data, ensure_ascii=False) + '\n')
                 rejected_count += 1
     
     print(f"✅ 被丢弃的MCQ数据已保存: {rejected_mcqs_file}")
     print(f"   包含 {rejected_count} 道被丢弃的题目")
     
-    # 5. 保存处理报告 (Markdown)
+    if revision_attempt_count > 0:
+        print(f"✅ 修改尝试数据已保存: {revision_attempts_file}")
+        print(f"   包含 {revision_attempt_count} 道有修改尝试的题目")
+    
+    # 5. 按诊断状态细分保存 (可选的更详细分类)
+    diagnosis_counts = {}
+    for result in results:
+        diagnosis = result.get("assessment_results", {}).get("quality_diagnosis", "UNKNOWN")
+        diagnosis_counts[diagnosis] = diagnosis_counts.get(diagnosis, 0) + 1
+        
+        # 为每种诊断状态创建单独文件 (仅当数量大于0时)
+        if diagnosis_counts[diagnosis] == 1:  # 第一次遇到这个诊断时创建文件
+            diagnosis_file = output_dir / f"{diagnosis.lower()}_mcqs_{timestamp}.jsonl"
+            
+            # 只为有意义的状态创建文件
+            if diagnosis in ["OK_Challenging", "OK_Robust", "Revision_Successful", 
+                           "Revision_Insufficient", "Revision_Invalid", "Revision_Risky"]:
+                with open(diagnosis_file, 'w', encoding='utf-8') as f:
+                    pass  # 创建空文件
+    
+    # 写入按诊断分类的数据
+    for result in results:
+        diagnosis = result.get("assessment_results", {}).get("quality_diagnosis", "UNKNOWN")
+        
+        if diagnosis in ["OK_Challenging", "OK_Robust", "Revision_Successful", 
+                       "Revision_Insufficient", "Revision_Invalid", "Revision_Risky"]:
+            diagnosis_file = output_dir / f"{diagnosis.lower()}_mcqs_{timestamp}.jsonl"
+            
+            with open(diagnosis_file, 'a', encoding='utf-8') as f:
+                # 根据不同状态保存不同数据
+                if result.get("assessment_results", {}).get("is_approved"):
+                    # 成功状态：保存最终的MCQ（原始或修改后）
+                    if result.get("revised_mcq"):
+                        mcq_data = serialize_object(result["revised_mcq"])
+                        mcq_data["original_question_id"] = serialize_object(result["original_mcq"])["question_id"]
+                    else:
+                        mcq_data = serialize_object(result["original_mcq"])
+                    
+                    mcq_with_assessment = {
+                        **mcq_data,
+                        "quality_assessment": {
+                            "diagnosis": diagnosis,
+                            "quality_score": result["assessment_results"]["final_quality_score"],
+                            "revision_count": result["assessment_results"]["revision_count"],
+                            "baseline_confidence": result.get("test_details", {}).get("baseline_response", {}).get("confidence"),
+                            "type": "approved" if result.get("assessment_results", {}).get("is_approved") else "rejected"
+                        }
+                    }
+                else:
+                    # 失败状态：保存原始题目和详细分析
+                    original_mcq_data = serialize_object(result["original_mcq"])
+                    mcq_with_assessment = {
+                        **original_mcq_data,
+                        "quality_assessment": {
+                            "diagnosis": diagnosis,
+                            "quality_score": result["assessment_results"].get("final_quality_score"),
+                            "revision_count": result["assessment_results"].get("revision_count", 0),
+                            "error_message": result["assessment_results"].get("error_message"),
+                            "type": "rejected"
+                        },
+                        "revision_attempts": {
+                            "revised_mcq": serialize_object(result.get("revised_mcq")) if result.get("revised_mcq") else None,
+                            "validity_verification": serialize_object(result.get("validity_verification_result")) if result.get("validity_verification_result") else None
+                        } if diagnosis.startswith("Revision_") else None
+                    }
+                
+                f.write(json.dumps(mcq_with_assessment, ensure_ascii=False) + '\n')
+    
+    print(f"📁 按诊断状态分类保存:")
+    for diagnosis, count in diagnosis_counts.items():
+        if diagnosis in ["OK_Challenging", "OK_Robust", "Revision_Successful", 
+                       "Revision_Insufficient", "Revision_Invalid", "Revision_Risky"] and count > 0:
+            print(f"   {diagnosis}: {count} 道题目")
+    
+    # 7. 保存处理报告 (Markdown)
     report_file = output_dir / f"assessment_report_{timestamp}.md"
     generate_report(results, successful_count, failed_count, config, report_file)
     print(f"✅ 处理报告已保存: {report_file}")
     
-    # 6. 生成详细HTML报告 (包含模型调用历史)
+    # 8. 生成详细HTML报告 (包含模型调用历史)
     html_report_file = output_dir / f"detailed_analysis_{timestamp}.html"
     generate_detailed_html_report(results, successful_count, failed_count, config, html_report_file)
     print(f"✅ 详细分析报告已保存: {html_report_file}")
@@ -954,13 +1202,16 @@ def generate_detailed_html_report(results, successful_count, failed_count, confi
         if result.get("revised_mcq"):
             revised = serialize_object(result["revised_mcq"])
             comparison = revised.get("comparison_with_original", {})
+            revision_mode = comparison.get("revision_mode", "replace")
             
             html_content += f"""
                 <details>
-                    <summary>修订对比 (共 {comparison.get('total_changes', 0)} 处变化)</summary>
+                    <summary>修订对比 - {revision_mode.upper()}模式 (共 {comparison.get('total_changes', 0)} 处变化)</summary>
                     <div class="comparison">
+                        <p><strong>修订模式:</strong> {revision_mode} ({comparison.get('original_option_count', 0)} → {comparison.get('revised_option_count', 0)} 选项)</p>
             """
             
+            # 显示干扰项变化（替换模式）
             if comparison.get("distractor_changes"):
                 html_content += "<h4>干扰项变化:</h4>"
                 for change in comparison["distractor_changes"]:
@@ -969,6 +1220,17 @@ def generate_detailed_html_report(results, successful_count, failed_count, confi
                         <strong>选项 {change['option_letter']}:</strong><br>
                         <span style="color: #dc3545;">原始: {change['original']}</span><br>
                         <span style="color: #28a745;">修订: {change['revised']}</span>
+                    </div>
+                    """
+            
+            # 显示新增选项（扩增模式）
+            if comparison.get("augmented_options"):
+                html_content += "<h4>新增选项:</h4>"
+                for option in comparison["augmented_options"]:
+                    html_content += f"""
+                    <div class="change-item">
+                        <strong>选项 {option['option_letter']} (新增):</strong><br>
+                        <span style="color: #007bff;">{option['content']}</span>
                     </div>
                     """
             
